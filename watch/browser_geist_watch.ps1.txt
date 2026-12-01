@@ -1,0 +1,100 @@
+$ErrorActionPreference = "SilentlyContinue"
+$dir = $PSScriptRoot
+$log = Join-Path $dir "watch.log"
+$py = (Get-Command python.exe -ErrorAction SilentlyContinue).Source
+if (-not $py) { $py = Join-Path $env:LOCALAPPDATA "Programs\Python\Python313\python.exe" }
+$profileDir = Join-Path $env:LOCALAPPDATA "Google\Chrome\User Data\Default"
+function Stamp { Get-Date -Format "yyyy-MM-dd HH:mm:ss" }
+function Log($m) { Add-Content -Path $log -Value ("[{0}] {1}" -f (Stamp), $m) }
+function SyncBadCount {
+  $n = 0
+  Get-ChildItem (Join-Path $profileDir "Sync Data\LevelDB\*") -File | ForEach-Object {
+    try { $fs = New-Object IO.FileStream($_.FullName, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+      $buf = New-Object byte[] $fs.Length; [void]$fs.Read($buf, 0, $buf.Length); $fs.Close()
+      $txt = [Text.Encoding]::ASCII.GetString($buf)
+      $n += ([regex]::Matches($txt, "search-boss")).Count + ([regex]::Matches($txt, "kvsrchrdr")).Count } catch {}
+  }
+  return $n
+}
+function WatchHashes {
+  $h = @{}
+  foreach ($f in @("Web Data","Web Data-wal","Secure Preferences","Preferences")) {
+    $p = Join-Path $profileDir $f
+    if (Test-Path $p) { try { $h[$f] = (Get-FileHash $p -Algorithm MD5).Hash } catch { $h[$f] = "locked" } }
+  }
+  return $h
+}
+function RegSnapshot {
+  $h = @{}
+  $roots = @("HKLM:\Software\Google\Chrome\NativeMessagingHosts","HKCU:\Software\Google\Chrome\NativeMessagingHosts",
+             "HKLM:\Software\Microsoft\Edge\NativeMessagingHosts","HKCU:\Software\Microsoft\Edge\NativeMessagingHosts",
+             "HKLM:\Software\Mozilla\NativeMessagingHosts","HKCU:\Software\Mozilla\NativeMessagingHosts",
+             "HKLM:\Software\Policies\Google\Chrome","HKCU:\Software\Policies\Google\Chrome",
+             "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run","HKLM:\Software\Microsoft\Windows\CurrentVersion\Run",
+             "HKCU:\Software\Microsoft\Windows\CurrentVersion\RunOnce","HKLM:\Software\Microsoft\Windows\CurrentVersion\RunOnce")
+  foreach ($r in $roots) {
+    if (Test-Path $r) {
+      Get-ChildItem $r -Recurse | ForEach-Object { $h[$_.Name] = 1 }
+      $props = Get-ItemProperty $r
+      $props.PSObject.Properties | Where-Object { $_.Name -notmatch "^PS" } | ForEach-Object { $h[($r + "::" + $_.Name + "=" + $_.Value)] = 1 }
+    }
+  }
+  return $h
+}
+function ProcSnapshot {
+  $h = @{}
+  Get-CimInstance Win32_Process | ForEach-Object {
+    if ($_.ExecutablePath -match "AppData|\\Temp\\|Downloads|ProgramData") {
+      $h[($_.Name + "|" + $_.ExecutablePath)] = ("pid={0} parent={1} cmd={2}" -f $_.ProcessId, $_.ParentProcessId, $_.CommandLine)
+    }
+  }
+  return $h
+}
+function ExtSnapshot {
+  $h = @{}
+  $dirs = @((Join-Path $profileDir "Extensions"),
+            (Join-Path $env:LOCALAPPDATA "Google\Chrome\User Data\Profile 1\Extensions"),
+            (Join-Path $env:LOCALAPPDATA "Microsoft\Edge\User Data\Default\Extensions"))
+  foreach ($d in $dirs) { if (Test-Path $d) { Get-ChildItem $d -Directory | ForEach-Object { $h[$_.FullName] = 1 } } }
+  return $h
+}
+function TaskSnapshot {
+  $h = @{}
+  Get-ScheduledTask | ForEach-Object {
+    $a = ($_.Actions | ForEach-Object { $_.Execute + " " + $_.Arguments }) -join ";"
+    if ($a -match "AppData|\\Temp\\|Downloads|ProgramData|Users\\") { $h[($_.TaskPath + $_.TaskName)] = $a }
+  }
+  return $h
+}
+function FullSweep($state, $reason) {
+  $wd = & $py (Join-Path $dir "check_webdata.py") 2>$null
+  if ($wd -match "bad=([1-9])") { Log "ALERT [$reason]: Web Data contains a bad search engine row: $wd" }
+  if ($wd -match "default_id=(\d+)" -and $Matches[1] -ne "34") { Log "ALERT [$reason]: default search provider id changed to $($Matches[1])" }
+  $r = RegSnapshot
+  foreach ($k in $r.Keys) { if (-not $state.reg.ContainsKey($k)) { Log "ALERT [$reason]: new registry entry: $k"; $state.reg[$k] = 1 } }
+  $p = ProcSnapshot
+  foreach ($k in $p.Keys) { if (-not $state.proc.ContainsKey($k)) { Log "ALERT [$reason]: new process from user-writable path: $k $($p[$k])"; $state.proc[$k] = $p[$k] } }
+  $e = ExtSnapshot
+  foreach ($k in $e.Keys) { if (-not $state.ext.ContainsKey($k)) { Log "ALERT [$reason]: new browser extension folder: $k"; $state.ext[$k] = 1 } }
+  $t = TaskSnapshot
+  foreach ($k in $t.Keys) { if (-not $state.tasks.ContainsKey($k)) { Log "ALERT [$reason]: new scheduled task with user path action: $k -> $($t[$k])"; $state.tasks[$k] = $t[$k] } }
+}
+Log "=== BrowserGeist Watch (Windows) started (fast tier 2s, full sweep 30s) ==="
+$state = @{ sync = SyncBadCount; reg = RegSnapshot; proc = ProcSnapshot; ext = ExtSnapshot; tasks = TaskSnapshot; hashes = WatchHashes }
+Log ("Baseline: syncBad={0} regKeys={1} userPathProcs={2} extFolders={3} userTasks={4}" -f $state.sync, $state.reg.Count, $state.proc.Count, $state.ext.Count, $state.tasks.Count)
+$lastFull = Get-Date
+while ($true) {
+  Start-Sleep -Seconds 2
+  $s = SyncBadCount
+  if ($s -gt $state.sync) {
+    Log "ALERT [fast]: sync store bad-string count rose $($state.sync) -> $s (something re-wrote search-boss/kvsrchrdr into Chrome sync data)"
+    $state.sync = $s
+    FullSweep $state "fast-trigger"
+    $lastFull = Get-Date
+  } elseif ($s -lt $state.sync) { $state.sync = $s }
+  $h = WatchHashes
+  $changed = $false
+  foreach ($k in $h.Keys) { if ($state.hashes[$k] -ne $h[$k]) { $changed = $true } }
+  if ($changed) { $state.hashes = $h; FullSweep $state "profile-file-change"; $lastFull = Get-Date }
+  elseif (((Get-Date) - $lastFull).TotalSeconds -ge 30) { FullSweep $state "scheduled"; $lastFull = Get-Date }
+}

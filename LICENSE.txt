@@ -1,0 +1,11 @@
+BrowserGeist
+
+Copyright (c) 2026 Andrew Stevens. All Rights Reserved.
+
+This software is provided for the buyer's own use on their own
+machines. No part of it may be redistributed, resold, sublicensed, or
+used to build a competing product. The author makes no warranty of any
+kind, express or implied, and is not liable for any damages arising
+from its use. Browser repairs act on the buyer's own browser profile;
+keep a backup of the profile before applying a repair, as the tool's
+own snapshot guidance describes.

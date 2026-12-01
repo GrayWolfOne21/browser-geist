@@ -1,0 +1,4 @@
+# The Guard and the Linux Watch are standard library only.
+# Windows needs pywin32 for the machine SID lookup the integrity
+# codes are keyed with.
+pywin32; sys_platform == "win32"
